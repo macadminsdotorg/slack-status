@@ -13887,12 +13887,12 @@
     },
     {
       "date": "2026-12-16",
-      "generated": "2026-12-16T04:59:53.694616",
+      "generated": "2026-12-16T20:07:07.857648",
       "membership": {
-        "total_registered": 89326,
-        "active": 84985,
+        "total_registered": 89340,
+        "active": 84999,
         "deactivated": 4341,
-        "full_members": 84981,
+        "full_members": 84995,
         "guests_multi_channel": 3,
         "guests_single_channel": 1,
         "admins": 27,
