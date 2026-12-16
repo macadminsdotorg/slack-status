@@ -26,6 +26,11 @@ from slack_sdk.errors import SlackApiError
 
 load_dotenv()
 
+# Range of days to look back for analytics when no date is given. Slack usually
+# publishes after 2 days but can run later.
+ANALYTICS_MIN_LAG_DAYS = 2
+ANALYTICS_MAX_LAG_DAYS = 7
+
 
 def log(msg: str):
     """Print diagnostic messages to stderr so stdout stays clean for data."""
@@ -37,6 +42,7 @@ class SlackStats:
 
     def __init__(self, user_token: str, bot_token: str = None):
         self.user_token = user_token
+        self.analytics_error = None
         self.user_client = WebClient(token=user_token)
         self.bot_client = WebClient(token=bot_token) if bot_token else self.user_client
 
@@ -125,6 +131,7 @@ class SlackStats:
         Returns:
             List of parsed JSON records, or None on error.
         """
+        self.analytics_error = None
         url = "https://slack.com/api/admin.analytics.getFile?" + urlencode({
             "type": analytics_type,
             "date": date,
@@ -151,6 +158,7 @@ class SlackStats:
             data = json.loads(body)
             if isinstance(data, dict) and not data.get("ok", True):
                 error = data.get("error", "unknown")
+                self.analytics_error = error
                 log(f"  [!] {analytics_type} analytics error: {error}")
                 return None
         except json.JSONDecodeError:
@@ -160,21 +168,47 @@ class SlackStats:
         lines = body.strip().split("\n")
         return [json.loads(line) for line in lines if line.strip()]
 
+    def _fetch_latest_channel_analytics(self) -> tuple:
+        """Fetch channel analytics for the most recent date Slack has published.
+
+        Steps back a day at a time, but only while Slack reports that the file
+        is not ready; any other error would recur for every date.
+
+        Returns:
+            Tuple of (date, records). Records is None if nothing was available,
+            in which case date is the most recent one tried.
+        """
+        now = datetime.now()
+        for lag in range(ANALYTICS_MIN_LAG_DAYS, ANALYTICS_MAX_LAG_DAYS + 1):
+            date = (now - timedelta(days=lag)).strftime("%Y-%m-%d")
+            log(f"Fetching channel analytics for {date}...")
+            records = self._fetch_analytics_file("public_channel", date)
+            if records:
+                return date, records
+            if self.analytics_error != "file_not_yet_available":
+                break
+            time.sleep(1.5)
+
+        return (now - timedelta(days=ANALYTICS_MIN_LAG_DAYS)).strftime("%Y-%m-%d"), None
+
     def get_analytics_stats(self, date: str = None) -> dict:
         """Fetch workspace analytics via admin.analytics.getFile.
 
-        Tries member analytics first; falls back to channel analytics
-        if member data is blocked (e.g. by email display settings).
+        Uses member analytics as the primary source; falls back to channel
+        analytics if member data is blocked (e.g. by email display settings).
 
         Args:
-            date: Date string in YYYY-MM-DD format. Defaults to 2 days ago.
+            date: Date string in YYYY-MM-DD format. Defaults to the most
+                recent date with published channel analytics.
 
         Returns:
             Aggregated message and activity statistics.
         """
         if date is None:
-            # Yesterday's data often isn't ready until late; default to 2 days ago
-            date = (datetime.now() - timedelta(days=2)).strftime("%Y-%m-%d")
+            date, channel_records = self._fetch_latest_channel_analytics()
+        else:
+            log(f"Fetching channel analytics for {date}...")
+            channel_records = self._fetch_analytics_file("public_channel", date)
 
         result = {"date": date}
 
@@ -215,11 +249,7 @@ class SlackStats:
                 "reactions_added": reactions_added,
             })
         else:
-            log("  Member analytics unavailable, trying channel analytics...")
-
-        # Always fetch channel analytics for channel-level stats
-        log(f"Fetching channel analytics for {date}...")
-        channel_records = self._fetch_analytics_file("public_channel", date)
+            log("  Member analytics unavailable, using channel analytics only.")
 
         if channel_records:
             ch_messages = sum(r.get("messages_posted_count", 0) for r in channel_records)

@@ -82,7 +82,7 @@ Set `OUTPUT_FORMAT` to control output:
 - **Member analytics** (`admin.analytics.getFile` type=member) is blocked by the `org_level_email_display_disabled` workspace setting. Per-user activity breakdowns are not available until this is enabled.
 - **Private channels** are not included. The `admin.conversations:read` scope required for workspace-wide private channel enumeration is only available on Enterprise Grid plans.
 - **All-time message totals** are not exposed by the Slack API. Cumulative totals are built over time from daily snapshots.
-- **Analytics lag**: Slack's channel analytics are typically available 2 days after the activity date.
+- **Analytics lag**: Slack's channel analytics are typically available 2 days after the activity date. If they are late, the collector steps back a day at a time, up to 7 days, and uses the most recent date available. The same activity date can therefore appear in more than one snapshot.
 
 ## Related projects
 
