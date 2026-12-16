@@ -80,16 +80,21 @@ jobs:
           if [ -f output/snapshot.json ]; then
             python3 -c "
           import json
+          def fmt(v):
+              return f'{v:,}' if isinstance(v, int) else 'N/A'
           with open('output/snapshot.json') as f:
               d = json.load(f)
               m = d.get('membership', {})
               c = d.get('channels', {})
               a = d.get('activity', {})
-              print(f'- **Active members:** {m.get(\"active\", \"N/A\"):,}')
-              print(f'- **Active channels:** {c.get(\"active_channels\", \"N/A\")}')
-              print(f'- **Messages ({a.get(\"date\", \"?\")}):** {a.get(\"channel_messages_posted\", a.get(\"messages_posted\", \"N/A\")):,}')
-              print(f'- **Unique viewers:** {a.get(\"channel_unique_viewers\", \"N/A\"):,}')
+              print(f'- **Active members:** {fmt(m.get(\"active\"))}')
+              print(f'- **Active channels:** {fmt(c.get(\"active_channels\"))}')
+              print(f'- **Messages ({a.get(\"date\", \"?\")}):** {fmt(a.get(\"channel_messages_posted\", a.get(\"messages_posted\")))}')
+              print(f'- **Unique viewers:** {fmt(a.get(\"channel_unique_viewers\"))}')
           " >> $GITHUB_STEP_SUMMARY
+            if ! python3 -c "import json, sys; sys.exit(not json.load(open('output/snapshot.json')).get('activity'))"; then
+              echo "::warning::Slack returned no activity analytics; this snapshot has membership and channel data only."
+            fi
           else
             echo "- Snapshot file not found -- collection may have failed." >> $GITHUB_STEP_SUMMARY
           fi
