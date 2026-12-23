@@ -14031,6 +14031,27 @@
         "active_channels": 1504,
         "archived_channels": 800
       }
+    },
+    {
+      "date": "2026-12-23",
+      "generated": "2026-12-23T17:21:57.831874",
+      "membership": {
+        "total_registered": 89404,
+        "active": 85062,
+        "deactivated": 4342,
+        "full_members": 85058,
+        "guests_multi_channel": 3,
+        "guests_single_channel": 1,
+        "admins": 28,
+        "owners": 6,
+        "primary_owner": 1,
+        "bots": 136
+      },
+      "channels": {
+        "total_channels": 2304,
+        "active_channels": 1504,
+        "archived_channels": 800
+      }
     }
   ]
 }
