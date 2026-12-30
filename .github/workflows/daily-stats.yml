@@ -17,7 +17,7 @@ concurrency:
 jobs:
   collect-and-publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -39,6 +39,7 @@ jobs:
         env:
           SLACK_USER_TOKEN: ${{ secrets.SLACK_USER_TOKEN }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_TEAM_ID: ${{ secrets.SLACK_TEAM_ID }}
           OUTPUT_FORMAT: snapshot
           OUTPUT_FILE: output/snapshot.json
         run: python slack-stats.py
@@ -90,7 +91,7 @@ jobs:
               print(f'- **Active members:** {fmt(m.get(\"active\"))}')
               print(f'- **Active channels:** {fmt(c.get(\"active_channels\"))}')
               print(f'- **Messages ({a.get(\"date\", \"?\")}):** {fmt(a.get(\"channel_messages_posted\", a.get(\"messages_posted\")))}')
-              print(f'- **Unique viewers:** {fmt(a.get(\"channel_unique_viewers\"))}')
+              print(f'- **Daily active members:** {fmt(a.get(\"members_active\"))}')
           " >> $GITHUB_STEP_SUMMARY
             if ! python3 -c "import json, sys; sys.exit(not json.load(open('output/snapshot.json')).get('activity'))"; then
               echo "::warning::Slack returned no activity analytics; this snapshot has membership and channel data only."

@@ -6,13 +6,15 @@ and generates a static HTML dashboard with interactive charts.
 
 Usage:
     python generate-dashboard.py --snapshot-file output/snapshot.json
+
+Without --snapshot-file the dashboard is rebuilt from the existing history.
 """
 
 import argparse
 import json
-import os
 import sys
 from datetime import datetime
+from html import escape
 from pathlib import Path
 
 BASE_DIR = Path(__file__).parent
@@ -49,7 +51,61 @@ def upsert_snapshot(history: dict, snapshot: dict) -> dict:
     # Sort chronologically
     snapshots.sort(key=lambda s: s.get("date", ""))
     history["snapshots"] = snapshots
+
+    # Only the latest rankings are shown, so don't accumulate old ones
+    for old in snapshots[:-1]:
+        old.pop("channel_rankings", None)
     return history
+
+
+def format_value(value) -> str:
+    """Format a card value, distinguishing missing data from a real zero."""
+    if value is None:
+        return '<span class="missing">No data</span>'
+    return f"{value:,}"
+
+
+def ranking_table(title: str, tip: str, value_heading: str, rows: list) -> str:
+    """Render one channel ranking as a panel."""
+    body = "".join(
+        f"<tr><td>#{escape(name)}</td><td>{escape(value)}</td></tr>" for name, value in rows
+    ) or '<tr><td colspan="2">None this week</td></tr>'
+    return f"""
+            <div class="chart-section">
+                <div class="chart-header"><h2 title="{escape(tip)}">{escape(title)}</h2></div>
+                <table class="compare-table ranking-table">
+                    <thead><tr><th>Channel</th><th>{escape(value_heading)}</th></tr></thead>
+                    <tbody>{body}</tbody>
+                </table>
+            </div>"""
+
+
+def render_rankings(rankings: dict) -> str:
+    """Render the channel ranking panels, or nothing without data."""
+    if not rankings:
+        return ""
+    period = f"{rankings['from']} to {rankings['to']}"
+    panels = [
+        ranking_table(
+            "Most Active Channels", f"Public channels with the most messages, {period}.",
+            "Messages", [(r["name"], f"{r['messages']:,}") for r in rankings["most_active"]],
+        ),
+        ranking_table(
+            "Fastest Growing Channels",
+            f"Public channels with the largest rise in messages, {period}, against the previous week.",
+            "Change", [(r["name"], f"+{r['change']:,}") for r in rankings["fastest_growing"]],
+        ),
+    ]
+    if "quietest" in rankings:
+        panels.append(ranking_table(
+            f"Quiet Channels ({rankings['quiet_count']:,})",
+            "Public, unarchived channels with no messages in the last 90 days, longest-quiet first.",
+            "Last message", [(r["name"], r["last_message"]) for r in rankings["quietest"]],
+        ))
+    return f"""
+        <div class="rankings-grid">{"".join(panels)}
+        </div>
+"""
 
 
 def generate_dashboard(history: dict):
@@ -63,6 +119,10 @@ def generate_dashboard(history: dict):
     membership = latest.get("membership", {})
     channels = latest.get("channels", {})
     activity = latest.get("activity", {})
+    rankings_html = render_rankings(latest.get("channel_rankings"))
+    chart_data = json.dumps(
+        [{k: v for k, v in s.items() if k != "channel_rankings"} for s in snapshots]
+    )
     generated = latest.get("generated", "")
 
     try:
@@ -378,6 +438,12 @@ def generate_dashboard(history: dict):
             line-height: 1.2;
         }}
 
+        .card .missing {{
+            font-size: 13px;
+            font-weight: 400;
+            color: var(--text-muted);
+        }}
+
         .card .status-dot {{
             display: inline-block;
             width: 6px;
@@ -401,6 +467,23 @@ def generate_dashboard(history: dict):
             grid-template-columns: 1fr 1fr;
             gap: 10px;
             margin-bottom: 14px;
+        }}
+
+        .rankings-grid {{
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+            gap: 10px;
+            margin-bottom: 14px;
+        }}
+
+        .ranking-table td:first-child {{
+            overflow-wrap: anywhere;
+        }}
+
+        .ranking-table th:last-child,
+        .ranking-table td:last-child {{
+            text-align: right;
+            white-space: nowrap;
         }}
 
         .chart-section {{
@@ -699,27 +782,27 @@ def generate_dashboard(history: dict):
         <div class="cards">
             <div class="card" title="Full members, multi-channel guests, and single-channel guests who have not been deactivated. Excludes bots and Workflow Builder automations.">
                 <span class="label"><span class="status-dot"></span>Active Members</span>
-                <span class="value">{membership.get('active', 0):,}</span>
+                <span class="value">{format_value(membership.get('active'))}</span>
             </div>
             <div class="card" title="Public channels that have not been archived. Does not include private channels or direct messages.">
                 <span class="label"><span class="status-dot"></span>Active Channels</span>
-                <span class="value">{channels.get('active_channels', 0):,}</span>
+                <span class="value">{format_value(channels.get('active_channels'))}</span>
             </div>
             <div class="card" title="Total messages posted across all public channels on the analytics date ({activity.get('date', 'N/A')}). Private channels and DMs are not included.">
                 <span class="label"><span class="status-dot"></span>Messages (daily)</span>
-                <span class="value">{activity.get('channel_messages_posted', activity.get('messages_posted', 0)):,}</span>
+                <span class="value">{format_value(activity.get('channel_messages_posted'))}</span>
             </div>
-            <div class="card" title="Unique members who viewed at least one public channel on the analytics date. A single member viewing multiple channels is counted once.">
-                <span class="label"><span class="status-dot"></span>Daily Viewers</span>
-                <span class="value">{activity.get('channel_unique_viewers', 0):,}</span>
+            <div class="card" title="Members who used Slack on the analytics date ({activity.get('date', 'N/A')}). Each member is counted once.">
+                <span class="label"><span class="status-dot"></span>Daily Active</span>
+                <span class="value">{format_value(activity.get('members_active'))}</span>
             </div>
-            <div class="card" title="Unique members who posted at least one message in a public channel on the analytics date. A single member posting in multiple channels is counted once.">
+            <div class="card" title="Members who posted in at least one channel, public or private, on the analytics date ({activity.get('date', 'N/A')}). Each member is counted once. Direct messages are not included.">
                 <span class="label"><span class="status-dot"></span>Daily Posters</span>
-                <span class="value">{activity.get('channel_unique_posters', 0):,}</span>
+                <span class="value">{format_value(activity.get('members_posted'))}</span>
             </div>
             <div class="card" title="Total emoji reactions added across all public channels on the analytics date ({activity.get('date', 'N/A')}).">
                 <span class="label"><span class="status-dot"></span>Reactions (daily)</span>
-                <span class="value">{activity.get('channel_reactions', activity.get('reactions_added', 0)):,}</span>
+                <span class="value">{format_value(activity.get('channel_reactions'))}</span>
             </div>
         </div>
 
@@ -770,15 +853,35 @@ def generate_dashboard(history: dict):
 
             <div class="chart-section">
                 <div class="chart-header">
-                    <h2 title="Unique viewers and posters per analytics date. Each member counted once regardless of how many channels they accessed.">Daily Engagement Over Time</h2>
-                    <button class="expand-btn" data-chart="engagementChart" data-title="Daily Engagement Over Time">expand</button>
+                    <h2 title="Viewers and posters of each public channel, added together. Someone who reads five channels counts five times.">Channel Reach Over Time</h2>
+                    <button class="expand-btn" data-chart="engagementChart" data-title="Channel Reach Over Time">expand</button>
                 </div>
                 <div class="chart-container">
                     <canvas id="engagementChart"></canvas>
                 </div>
             </div>
-        </div>
 
+            <div class="chart-section">
+                <div class="chart-header">
+                    <h2 title="Members who used Slack, and who posted in a channel, per analytics date. Each member is counted once.">Daily Active Members</h2>
+                    <button class="expand-btn" data-chart="membersChart" data-title="Daily Active Members">expand</button>
+                </div>
+                <div class="chart-container">
+                    <canvas id="membersChart"></canvas>
+                </div>
+            </div>
+
+            <div class="chart-section">
+                <div class="chart-header">
+                    <h2 title="Daily active members as a percentage of active accounts.">Share of Members Active</h2>
+                    <button class="expand-btn" data-chart="activeShareChart" data-title="Share of Members Active">expand</button>
+                </div>
+                <div class="chart-container">
+                    <canvas id="activeShareChart"></canvas>
+                </div>
+            </div>
+        </div>
+{rankings_html}
         <div class="modal-overlay" id="chartModal">
             <div class="modal-content">
                 <div class="modal-header">
@@ -802,7 +905,7 @@ def generate_dashboard(history: dict):
     </div>
 
     <script>
-    const DATA = {json.dumps(snapshots)};
+    const DATA = {chart_data};
 
     /* ---- Theme toggle ---- */
     const THEMES = ['dark', 'light', 'system'];
@@ -1008,7 +1111,7 @@ def generate_dashboard(history: dict):
             if (last.channels) merged.channels = last.channels;
 
             /* For activity: average across the period */
-            let activityKeys = ['channel_messages_posted', 'channel_files_shared',
+            let activityKeys = ['channel_messages_posted', 'members_active', 'members_posted',
                 'channel_reactions', 'channel_unique_viewers', 'channel_unique_posters',
                 'messages_posted', 'reactions_added'];
 
@@ -1154,14 +1257,20 @@ def generate_dashboard(history: dict):
     let chartDatasets = {{}};
 
     function buildChart(canvasId, labels, datasets) {{
-        if (labels.length < 1) {{
-            let container = document.getElementById(canvasId).parentElement;
-            container.innerHTML = '<div class="no-data">Insufficient data for trends -- check back after more daily snapshots have been collected.</div>';
-            return;
-        }}
-
         if (chartInstances[canvasId]) {{
             chartInstances[canvasId].destroy();
+            delete chartInstances[canvasId];
+        }}
+
+        let canvas = document.getElementById(canvasId);
+        let hasData = datasets.some(function(ds) {{ return ds.data.some(function(v) {{ return v !== null; }}); }});
+        canvas.hidden = !hasData;
+        document.querySelector('.expand-btn[data-chart="' + canvasId + '"]').hidden = !hasData;
+        if (!hasData) {{
+            if (!canvas.nextElementSibling) {{
+                canvas.insertAdjacentHTML('afterend', '<div class="no-data">No data collected yet.</div>');
+            }}
+            return;
         }}
 
         /* Store dataset config for modal re-use */
@@ -1254,7 +1363,7 @@ def generate_dashboard(history: dict):
 
             buildChart('engagementChart', dates, [
                 {{
-                    label: 'Unique Viewers',
+                    label: 'Channel Viewers',
                     data: viewData.map(s => getField(s, 'activity.channel_unique_viewers')),
                     borderColor: accentPurple,
                     backgroundColor: accentPurple + '14',
@@ -1262,11 +1371,44 @@ def generate_dashboard(history: dict):
                     pointRadius: 3, pointBackgroundColor: accentPurple,
                 }},
                 {{
-                    label: 'Unique Posters',
+                    label: 'Channel Posters',
                     data: viewData.map(s => getField(s, 'activity.channel_unique_posters')),
                     borderColor: accentTeal,
                     tension: 0.3, borderWidth: 1.5,
                     pointRadius: 2, pointBackgroundColor: accentTeal,
+                }},
+            ]);
+
+            buildChart('membersChart', dates, [
+                {{
+                    label: 'Active Members',
+                    data: viewData.map(s => getField(s, 'activity.members_active')),
+                    borderColor: accentBlue,
+                    backgroundColor: accentBlue + '14',
+                    fill: true, tension: 0.3, borderWidth: 1.5,
+                    pointRadius: 3, pointBackgroundColor: accentBlue,
+                }},
+                {{
+                    label: 'Posted in a Channel',
+                    data: viewData.map(s => getField(s, 'activity.members_posted')),
+                    borderColor: accentTeal,
+                    tension: 0.3, borderWidth: 1.5,
+                    pointRadius: 2, pointBackgroundColor: accentTeal,
+                }},
+            ]);
+
+            buildChart('activeShareChart', dates, [
+                {{
+                    label: '% of Members Active',
+                    data: viewData.map(function(s) {{
+                        let active = getField(s, 'activity.members_active');
+                        let total = getField(s, 'membership.active');
+                        return active !== null && total ? Math.round(active / total * 1000) / 10 : null;
+                    }}),
+                    borderColor: accentGreen,
+                    backgroundColor: accentGreen + '14',
+                    fill: true, tension: 0.3, borderWidth: 1.5,
+                    pointRadius: 3, pointBackgroundColor: accentGreen,
                 }},
             ]);
         }});
@@ -1287,8 +1429,10 @@ def generate_dashboard(history: dict):
         {{ label: 'Archived Channels', path: 'channels.archived_channels', tip: 'Channels that have been archived. They remain searchable but no new messages can be posted.' }},
         {{ label: 'Messages Posted', path: 'activity.channel_messages_posted', tip: 'Total messages posted across all public channels on the analytics date. Private channels and DMs not included.' }},
         {{ label: 'Reactions', path: 'activity.channel_reactions', tip: 'Total emoji reactions added across all public channels on the analytics date.' }},
-        {{ label: 'Unique Viewers', path: 'activity.channel_unique_viewers', tip: 'Unique members who viewed at least one public channel. Each member counted once regardless of how many channels viewed.' }},
-        {{ label: 'Unique Posters', path: 'activity.channel_unique_posters', tip: 'Unique members who posted at least one message in a public channel. Each member counted once.' }},
+        {{ label: 'Daily Active Members', path: 'activity.members_active', tip: 'Members who used Slack on the analytics date. Each member is counted once.' }},
+        {{ label: 'Members Posting', path: 'activity.members_posted', tip: 'Members who posted in at least one channel on the analytics date. Each member is counted once.' }},
+        {{ label: 'Channel Viewers', path: 'activity.channel_unique_viewers', tip: 'Viewers of each public channel, added together. Someone who reads five channels counts five times.' }},
+        {{ label: 'Channel Posters', path: 'activity.channel_unique_posters', tip: 'Posters in each public channel, added together. Someone who posts in five channels counts five times.' }},
     ];
 
     /* All snapshot dates sorted chronologically */
@@ -1476,25 +1620,24 @@ def generate_dashboard(history: dict):
 
 def main():
     parser = argparse.ArgumentParser(description="Generate MacAdmins Slack statistics dashboard")
-    parser.add_argument("--snapshot-file", required=True, help="Path to the snapshot JSON file")
+    parser.add_argument("--snapshot-file", help="Snapshot JSON file to add to the history first")
     args = parser.parse_args()
 
-    # Load snapshot
-    snapshot_path = Path(args.snapshot_file)
-    if not snapshot_path.exists():
-        print(f"Error: Snapshot file not found: {snapshot_path}", file=sys.stderr)
-        sys.exit(1)
-
-    with open(snapshot_path) as f:
-        snapshot = json.load(f)
-
-    print(f"Loaded snapshot for {snapshot.get('date', 'unknown date')}", file=sys.stderr)
-
-    # Load history, upsert, save
     history = load_history()
-    history = upsert_snapshot(history, snapshot)
-    save_history(history)
-    print(f"History updated: {len(history['snapshots'])} snapshot(s)", file=sys.stderr)
+
+    if args.snapshot_file:
+        snapshot_path = Path(args.snapshot_file)
+        if not snapshot_path.exists():
+            print(f"Error: Snapshot file not found: {snapshot_path}", file=sys.stderr)
+            sys.exit(1)
+
+        with open(snapshot_path) as f:
+            snapshot = json.load(f)
+        print(f"Loaded snapshot for {snapshot.get('date', 'unknown date')}", file=sys.stderr)
+
+        history = upsert_snapshot(history, snapshot)
+        save_history(history)
+        print(f"History updated: {len(history['snapshots'])} snapshot(s)", file=sys.stderr)
 
     # Generate dashboard
     generate_dashboard(history)
