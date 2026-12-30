@@ -4,45 +4,36 @@
 Pulls user, message, and file statistics from the Slack API using
 admin.analytics and users.list endpoints.
 
-Requires a User Token (xoxp-) with scopes:
+Requires an organisation-level User Token (xoxp-) with scopes:
     users:read, users:read.email, admin.analytics:read, files:read
 """
 
 import csv
-import gzip
 import io
 import json
 import os
 import sys
 import time
 from collections import Counter
-from datetime import datetime, timedelta
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from datetime import datetime
 
 from dotenv import load_dotenv
 from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
 
+from slack_analytics import AnalyticsClient, log
+
 load_dotenv()
-
-# Range of days to look back for analytics when no date is given. Slack usually
-# publishes after 2 days but can run later.
-ANALYTICS_MIN_LAG_DAYS = 2
-ANALYTICS_MAX_LAG_DAYS = 7
-
-
-def log(msg: str):
-    """Print diagnostic messages to stderr so stdout stays clean for data."""
-    print(msg, file=sys.stderr, flush=True)
 
 
 class SlackStats:
     """Gathers and reports workspace statistics from Slack."""
 
-    def __init__(self, user_token: str, bot_token: str = None):
-        self.user_token = user_token
-        self.analytics_error = None
+    def __init__(self, user_token: str, bot_token: str = None, team_id: str = None):
+        self.analytics = AnalyticsClient(user_token, team_id)
+        # Organisation-level tokens must say which workspace to list.
+        self.team_args = {"team_id": team_id} if team_id else {}
+        self.public_channels = {}
         self.user_client = WebClient(token=user_token)
         self.bot_client = WebClient(token=bot_token) if bot_token else self.user_client
 
@@ -56,7 +47,7 @@ class SlackStats:
 
         while True:
             try:
-                kwargs = {"limit": 200}
+                kwargs = {"limit": 200, **self.team_args}
                 if cursor:
                     kwargs["cursor"] = cursor
 
@@ -121,162 +112,36 @@ class SlackStats:
             "owner_names": [u.get("real_name", u.get("name", "Unknown")) for u in owners],
         }
 
-    def _fetch_analytics_file(self, analytics_type: str, date: str) -> list:
-        """Fetch an analytics file via direct HTTP (handles gzip responses).
-
-        Args:
-            analytics_type: 'member' or 'public_channel'.
-            date: Date string in YYYY-MM-DD format.
-
-        Returns:
-            List of parsed JSON records, or None on error.
-        """
-        self.analytics_error = None
-        url = "https://slack.com/api/admin.analytics.getFile?" + urlencode({
-            "type": analytics_type,
-            "date": date,
-        })
-        req = Request(url, headers={
-            "Authorization": f"Bearer {self.user_token}",
-        })
-
-        try:
-            resp = urlopen(req)
-            raw = resp.read()
-        except Exception as e:
-            log(f"  [!] HTTP error fetching {analytics_type} analytics: {e}")
-            return None
-
-        # Decompress if gzipped
-        try:
-            body = gzip.decompress(raw).decode("utf-8")
-        except (gzip.BadGzipFile, OSError):
-            body = raw.decode("utf-8")
-
-        # Check for JSON error response
-        try:
-            data = json.loads(body)
-            if isinstance(data, dict) and not data.get("ok", True):
-                error = data.get("error", "unknown")
-                self.analytics_error = error
-                log(f"  [!] {analytics_type} analytics error: {error}")
-                return None
-        except json.JSONDecodeError:
-            pass
-
-        # Parse NDJSON
-        lines = body.strip().split("\n")
-        return [json.loads(line) for line in lines if line.strip()]
-
-    def _fetch_latest_channel_analytics(self) -> tuple:
-        """Fetch channel analytics for the most recent date Slack has published.
-
-        Steps back a day at a time, but only while Slack reports that the file
-        is not ready; any other error would recur for every date.
-
-        Returns:
-            Tuple of (date, records). Records is None if nothing was available,
-            in which case date is the most recent one tried.
-        """
-        now = datetime.now()
-        for lag in range(ANALYTICS_MIN_LAG_DAYS, ANALYTICS_MAX_LAG_DAYS + 1):
-            date = (now - timedelta(days=lag)).strftime("%Y-%m-%d")
-            log(f"Fetching channel analytics for {date}...")
-            records = self._fetch_analytics_file("public_channel", date)
-            if records:
-                return date, records
-            if self.analytics_error != "file_not_yet_available":
-                break
-            time.sleep(1.5)
-
-        return (now - timedelta(days=ANALYTICS_MIN_LAG_DAYS)).strftime("%Y-%m-%d"), None
-
     def get_analytics_stats(self, date: str = None) -> dict:
-        """Fetch workspace analytics via admin.analytics.getFile.
-
-        Uses member analytics as the primary source; falls back to channel
-        analytics if member data is blocked (e.g. by email display settings).
+        """Fetch one day of channel and member activity totals.
 
         Args:
             date: Date string in YYYY-MM-DD format. Defaults to the most
                 recent date with published channel analytics.
 
         Returns:
-            Aggregated message and activity statistics.
+            Aggregated activity statistics, or None if nothing is available.
         """
         if date is None:
-            date, channel_records = self._fetch_latest_channel_analytics()
-        else:
-            log(f"Fetching channel analytics for {date}...")
-            channel_records = self._fetch_analytics_file("public_channel", date)
+            log("Finding the latest analytics date...")
+            date = self.analytics.latest_date()
+            if date is None:
+                return None
 
-        result = {"date": date}
+        log(f"Fetching channel analytics for {date}...")
+        result = self.analytics.channel_totals(date) or {}
 
-        # Try member analytics
         log(f"Fetching member analytics for {date}...")
-        member_records = self._fetch_analytics_file("member", date)
+        result.update(self.analytics.member_totals(date) or {})
 
-        if member_records:
-            total_messages = 0
-            total_files = 0
-            active_users = 0
-            active_posters = 0
-            active_readers = 0
-            reactions_added = 0
+        return {**result, "date": date} if result else None
 
-            for record in member_records:
-                msgs = record.get("messages_posted", 0)
-                files = record.get("files_added_count", 0)
-                total_messages += msgs
-                total_files += files
-                reactions_added += record.get("reactions_added_count", 0)
-
-                if record.get("is_active", False):
-                    active_users += 1
-                if msgs > 0:
-                    active_posters += 1
-                if record.get("messages_read_count", 0) > 0:
-                    active_readers += 1
-
-            result.update({
-                "source": "member",
-                "members_in_analytics": len(member_records),
-                "active_users": active_users,
-                "active_posters": active_posters,
-                "active_readers": active_readers,
-                "messages_posted": total_messages,
-                "files_shared": total_files,
-                "reactions_added": reactions_added,
-            })
-        else:
-            log("  Member analytics unavailable, using channel analytics only.")
-
-        if channel_records:
-            ch_messages = sum(r.get("messages_posted_count", 0) for r in channel_records)
-            ch_reactions = sum(r.get("reactions_added_count", 0) for r in channel_records)
-            ch_files = sum(r.get("files_added_count", 0) for r in channel_records)
-            ch_viewers = sum(r.get("members_who_viewed_count", 0) for r in channel_records)
-            ch_posters = sum(r.get("members_who_posted_count", 0) for r in channel_records)
-
-            result.update({
-                "channels_in_analytics": len(channel_records),
-                "channel_messages_posted": ch_messages,
-                "channel_files_shared": ch_files,
-                "channel_reactions": ch_reactions,
-                "channel_unique_viewers": ch_viewers,
-                "channel_unique_posters": ch_posters,
-            })
-
-            # If member analytics failed, use channel data as primary source
-            if "source" not in result:
-                result["source"] = "public_channel"
-                result["messages_posted"] = ch_messages
-                result["reactions_added"] = ch_reactions
-
-        if len(result) <= 2:
+    def get_channel_rankings(self, date: str) -> dict:
+        """Rank public channels; run get_channel_stats first to list them."""
+        if not self.public_channels:
             return None
-
-        return result
+        log(f"Ranking public channels for the week to {date}...")
+        return self.analytics.channel_rankings(date, self.public_channels)
 
     def get_file_stats(self) -> dict:
         """Fetch file statistics from files.list."""
@@ -293,6 +158,7 @@ class SlackStats:
                 response = self.user_client.files_list(
                     count=100,
                     page=page,
+                    **self.team_args,
                 )
 
                 files = response.get("files", [])
@@ -353,7 +219,7 @@ class SlackStats:
 
         while True:
             try:
-                kwargs = {"limit": 200, "exclude_archived": False}
+                kwargs = {"limit": 200, "exclude_archived": False, **self.team_args}
                 if cursor:
                     kwargs["cursor"] = cursor
 
@@ -381,6 +247,9 @@ class SlackStats:
 
         active = [c for c in channels if not c.get("is_archived")]
         archived = [c for c in channels if c.get("is_archived")]
+        self.public_channels = {
+            c["id"]: c["name"] for c in active if not c.get("is_private")
+        }
 
         return {
             "total_channels": len(channels),
@@ -428,30 +297,20 @@ def format_text_report(user_stats: dict, analytics: dict, file_stats: dict, chan
         lines.append(f"  Archived:               {channel_stats['archived_channels']:,}")
 
     if analytics:
-        source = analytics.get("source", "unknown")
         lines.append("")
-        lines.append(f"ACTIVITY ({analytics['date']}, source: {source})")
+        lines.append(f"ACTIVITY ({analytics['date']})")
         lines.append("-" * 30)
 
-        if source == "member":
-            lines.append(f"  Active users:           {analytics['active_users']:,}")
-            lines.append(f"  Active posters:         {analytics['active_posters']:,}")
-            lines.append(f"  Active readers:         {analytics['active_readers']:,}")
-            lines.append(f"  Messages posted:        {analytics['messages_posted']:,}")
-            lines.append(f"  Files shared:           {analytics['files_shared']:,}")
-            lines.append(f"  Reactions added:        {analytics['reactions_added']:,}")
+        if "members_active" in analytics:
+            lines.append(f"  Members active:         {analytics['members_active']:,}")
+            lines.append(f"  Members posting:        {analytics['members_posted']:,}")
 
         if "channels_in_analytics" in analytics:
             lines.append(f"  Channels tracked:       {analytics['channels_in_analytics']:,}")
             lines.append(f"  Channel messages:       {analytics['channel_messages_posted']:,}")
-            lines.append(f"  Channel files:          {analytics['channel_files_shared']:,}")
             lines.append(f"  Channel reactions:      {analytics['channel_reactions']:,}")
-            lines.append(f"  Unique viewers:         {analytics['channel_unique_viewers']:,}")
-            lines.append(f"  Unique posters:         {analytics['channel_unique_posters']:,}")
-
-        if source == "public_channel" and "channels_in_analytics" not in analytics:
-            lines.append(f"  Messages posted:        {analytics.get('messages_posted', 0):,}")
-            lines.append(f"  Reactions added:        {analytics.get('reactions_added', 0):,}")
+            lines.append(f"  Viewers (all channels): {analytics['channel_unique_viewers']:,}")
+            lines.append(f"  Posters (all channels): {analytics['channel_unique_posters']:,}")
 
     if file_stats:
         lines.append("")
@@ -501,8 +360,8 @@ def format_csv_report(user_stats: dict, analytics: dict, file_stats: dict, chann
             values.append(channel_stats.get(key, ""))
 
     if analytics:
-        for key in ("active_users", "active_posters", "active_readers",
-                     "messages_posted", "files_shared", "reactions_added"):
+        for key in ("members_active", "members_posted", "channel_messages_posted",
+                     "channel_reactions", "channel_unique_viewers", "channel_unique_posters"):
             headers.append(key)
             values.append(analytics.get(key, ""))
 
@@ -517,7 +376,7 @@ def format_csv_report(user_stats: dict, analytics: dict, file_stats: dict, chann
     return output.getvalue()
 
 
-def format_snapshot(user_stats: dict, analytics: dict, channel_stats: dict) -> dict:
+def format_snapshot(user_stats: dict, analytics: dict, channel_stats: dict, rankings: dict = None) -> dict:
     """Build a snapshot dict suitable for historical storage.
 
     Strips PII (admin/owner names) and focuses on numeric data
@@ -540,6 +399,9 @@ def format_snapshot(user_stats: dict, analytics: dict, channel_stats: dict) -> d
     if analytics:
         snapshot["activity"] = analytics
 
+    if rankings:
+        snapshot["channel_rankings"] = rankings
+
     return snapshot
 
 
@@ -548,16 +410,16 @@ def main():
     bot_token = os.getenv("SLACK_BOT_TOKEN")
     output_format = os.getenv("OUTPUT_FORMAT", "text").lower()
     output_file = os.getenv("OUTPUT_FILE")
-    analytics_date = os.getenv("ANALYTICS_DATE")
+    analytics_date = os.getenv("ANALYTICS_DATE") or None
+    team_id = os.getenv("SLACK_TEAM_ID") or None
 
     if not user_token:
         log("Error: SLACK_USER_TOKEN is required.")
         log("Copy .env.example to .env and fill in your token.")
         sys.exit(1)
 
-    stats = SlackStats(user_token=user_token, bot_token=bot_token)
+    stats = SlackStats(user_token=user_token, bot_token=bot_token, team_id=team_id)
 
-    # Analytics uses direct HTTP, not subject to SDK rate limits
     analytics = stats.get_analytics_stats(date=analytics_date)
     channel_stats = stats.get_channel_stats()
 
@@ -569,7 +431,8 @@ def main():
     user_stats = stats.get_user_stats()
 
     if output_format == "snapshot":
-        snapshot = format_snapshot(user_stats, analytics, channel_stats)
+        rankings = stats.get_channel_rankings(analytics["date"]) if analytics else None
+        snapshot = format_snapshot(user_stats, analytics, channel_stats, rankings)
         result = json.dumps(snapshot, indent=2)
     elif output_format == "json":
         result = format_json_report(user_stats, analytics, file_stats, channel_stats)

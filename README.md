@@ -8,7 +8,9 @@ Workspace statistics dashboard for the MacAdmins Slack. Collects membership, cha
 
 - **Membership**: active members, total registered, deactivated, full members, guests, admins, owners, bots
 - **Channels**: total, active, archived (public channels)
-- **Daily activity**: messages posted, reactions added, unique viewers, unique posters (sourced from Slack's channel analytics)
+- **Daily activity**: messages posted and reactions added in public channels, plus viewers and posters summed across channels
+- **Daily members**: distinct members active and posting, and the share of members active
+- **Channel rankings**: most active, fastest growing, and quiet public channels
 
 Data is collected once per day at 10:00 UTC and appended to a historical data store. The dashboard displays current values, trend charts over time, and a snapshot comparison tool with date pickers.
 
@@ -36,7 +38,7 @@ Features:
 ### Prerequisites
 
 - Python 3.11+
-- A Slack app with these **User Token Scopes**: `users:read`, `users:read.email`, `admin.analytics:read`, `files:read`
+- A Slack app **installed at organisation level** by an Org Owner or Admin, with these **User Token Scopes**: `users:read`, `users:read.email`, `admin.analytics:read`, `files:read`
 - Optionally a **Bot Token** with `users:read` for the user list (falls back to the user token)
 
 ### Local development
@@ -61,10 +63,26 @@ Add these repository secrets:
 
 - `SLACK_USER_TOKEN` -- the `xoxp-` user OAuth token
 - `SLACK_BOT_TOKEN` -- (optional) the `xoxb-` bot token
+- `SLACK_TEAM_ID` -- (optional) the workspace ID (`T...`), needed if an organisation-level token is used to list users and channels
 
 Enable GitHub Pages with **Source: GitHub Actions** in the repository settings.
 
 The workflow runs daily at 10:00 UTC and can also be triggered manually from the Actions tab.
+
+### Backfilling
+
+`backfill-history.py` fills in activity for past dates, including snapshots that were stored without it. Add `--members` for daily active members, which is much slower.
+
+```bash
+python backfill-history.py --from 2026-10-10 --to 2026-12-27
+python generate-dashboard.py
+```
+
+### Tests
+
+```bash
+python -m unittest
+```
 
 ## Output formats
 
@@ -79,10 +97,11 @@ Set `OUTPUT_FORMAT` to control output:
 
 ## Known limitations
 
-- **Member analytics** (`admin.analytics.getFile` type=member) is blocked by the `org_level_email_display_disabled` workspace setting. Per-user activity breakdowns are not available until this is enabled.
-- **Private channels** are not included. The `admin.conversations:read` scope required for workspace-wide private channel enumeration is only available on Enterprise Grid plans.
+- **Member analytics** are stored only as daily totals. Per-member rows are never written to disk, as this repository and site are public.
+- **Private channels** are not included in channel figures or rankings.
+- **Channel viewers and posters** add up each channel's own count, so one person counts once per channel. The daily member figures count each person once.
 - **All-time message totals** are not exposed by the Slack API. Cumulative totals are built over time from daily snapshots.
-- **Analytics lag**: Slack's channel analytics are typically available 2 days after the activity date. If they are late, the collector steps back a day at a time, up to 7 days, and uses the most recent date available. The same activity date can therefore appear in more than one snapshot.
+- **Analytics lag**: Slack publishes analytics after the activity date, typically by 2 days. The collector uses the most recent date available. The same activity date can therefore appear in more than one snapshot.
 
 ## Related projects
 
